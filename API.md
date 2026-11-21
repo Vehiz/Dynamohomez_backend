@@ -394,6 +394,24 @@ Returns:
 }
 ```
 
+## Admin (read-only MVP)
+
+All admin routes require `Authorization: Bearer <accessToken>` and an `admin` role claim. Admin accounts must be provisioned by an authorized operator; public registration and self-service role changes cannot grant this role. See `ADMIN_ACCESS.md`.
+
+### `GET /admin/overview`
+
+Returns aggregate user/listing counts, pending verification and request counts, current-month wallet top-up volume, and seven daily user/listing counts. It does not return user-level or payment-level records.
+
+### `GET /admin/listings`
+
+Returns paginated listing summaries only; it omits poster contact information, street addresses, images, and verification documents.
+
+Query (optional): `page` (default 1), `limit` (default 20, max 100), `type` (`shared`, `roommate`, or `takeover`), and `search` (max 100 characters).
+
+Example: `GET /admin/listings?page=1&limit=20&type=shared&search=lekki`
+
+These endpoints are read-only. Listing moderation, document access/review, wallet adjustments, user management, support, and audit-log APIs are not yet available.
+
 ---
 
 ## Notes

@@ -4,6 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "tsx watch src/main.ts",
+    "admin:create": "tsx scripts/create-dev-admin.ts",
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/main.js",
     "type-check": "tsc -p tsconfig.json --noEmit",

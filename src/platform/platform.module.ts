@@ -6,6 +6,7 @@ import { RequestsController } from './platform.requests.controller';
 import { UsersController } from './platform.users.controller';
 import { StatsController } from './platform.stats.controller';
 import { WalletController } from './platform.wallet.controller';
+import { AdminController } from './platform.admin.controller';
 import { DatabaseService } from '../config/database';
 
 @Module({
@@ -16,6 +17,7 @@ import { DatabaseService } from '../config/database';
     UsersController,
     StatsController,
     WalletController,
+    AdminController,
   ],
   providers: [PlatformService, DatabaseService],
   exports: [PlatformService],

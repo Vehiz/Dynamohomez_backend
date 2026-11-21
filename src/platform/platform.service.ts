@@ -11,6 +11,7 @@ import { randomUUID } from 'crypto';
 import { mkdir, unlink, writeFile } from 'fs/promises';
 import { extname, resolve } from 'path';
 import { HousingRequestRecord, ListingImageRecord, ListingRecord, MatchRecord, ProfileRecord, PropertyRecord, PropertyUnitRecord, RequestRecord } from './platform.types';
+import { AdminListingPage, AdminListingStatus, AdminOverview } from './admin.types';
 import { DatabaseService } from '../config/database';
 
 @Injectable()
@@ -1157,6 +1158,135 @@ export class PlatformService {
     );
     await this.databaseService.query('DELETE FROM app_saved_listings WHERE user_id = $1', [userId]);
     await this.databaseService.query('DELETE FROM app_auth_users WHERE id = $1', [userId]);
+  }
+
+  async getAdminOverview(): Promise<AdminOverview> {
+    await this.ensureSchemaReady();
+
+    const [users, listings, pendingListings, verifications, requests, walletVolume, trendRows] = await Promise.all([
+      this.databaseService.query<{ count: number }>(
+        'SELECT COUNT(*)::int AS count FROM app_auth_users',
+      ),
+      this.databaseService.query<{ count: number }>(
+        'SELECT COUNT(*)::int AS count FROM app_listings',
+      ),
+      this.databaseService.query<{ count: number }>(`
+        SELECT COUNT(*)::int AS count FROM app_listings
+        WHERE COALESCE(data->>'listingVerificationStatus', data->>'propertyVerificationStatus', 'unverified')
+          IN ('pending', 'in-review')
+      `),
+      this.databaseService.query<{ count: number }>(
+        "SELECT COUNT(*)::int AS count FROM app_listing_verification_documents WHERE status = 'pending'",
+      ),
+      this.databaseService.query<{ count: number }>(
+        "SELECT COUNT(*)::int AS count FROM app_requests WHERE data->>'status' = 'pending'",
+      ),
+      this.databaseService.query<{ amount: string | null }>(`
+        SELECT COALESCE(SUM(
+          CASE
+            WHEN data->>'action' = 'top-up'
+              AND COALESCE(data->>'nairaAmount', '') ~ '^[0-9]+(\\.[0-9]+)?$'
+            THEN (data->>'nairaAmount')::numeric
+            ELSE 0
+          END
+        ), 0)::text AS amount
+        FROM app_wallet_transactions
+        WHERE created_at >= date_trunc('month', NOW())
+      `),
+      this.databaseService.query<{ date: string; users: number; listings: number }>(`
+        SELECT
+          days.day::date::text AS date,
+          (SELECT COUNT(*)::int FROM app_auth_users u
+            WHERE u.created_at >= days.day AND u.created_at < days.day + INTERVAL '1 day') AS users,
+          (SELECT COUNT(*)::int FROM app_listings l
+            WHERE l.created_at >= days.day AND l.created_at < days.day + INTERVAL '1 day') AS listings
+        FROM generate_series(CURRENT_DATE - INTERVAL '6 days', CURRENT_DATE, INTERVAL '1 day') AS days(day)
+        ORDER BY days.day
+      `),
+    ]);
+
+    return {
+      users: Number(users[0]?.count ?? 0),
+      listings: Number(listings[0]?.count ?? 0),
+      pendingListings: Number(pendingListings[0]?.count ?? 0),
+      pendingVerifications: Number(verifications[0]?.count ?? 0),
+      pendingRequests: Number(requests[0]?.count ?? 0),
+      walletVolumeNaira: Number(walletVolume[0]?.amount ?? 0),
+      trend: trendRows.map((row) => ({
+        date: row.date,
+        users: Number(row.users),
+        listings: Number(row.listings),
+      })),
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  async getAdminListings(filters: {
+    page?: number;
+    limit?: number;
+    type?: string;
+    search?: string;
+  }): Promise<AdminListingPage> {
+    await this.ensureSchemaReady();
+
+    const page = Math.max(1, Math.trunc(filters.page || 1));
+    const limit = Math.min(100, Math.max(1, Math.trunc(filters.limit || 20)));
+    const offset = (page - 1) * limit;
+    const type = filters.type || null;
+    const search = filters.search?.trim() || null;
+    const where = `
+      data->>'type' IN ('shared', 'roommate', 'takeover')
+      AND ($1::text IS NULL OR data->>'type' = $1)
+      AND (
+        $2::text IS NULL
+        OR COALESCE(data->>'title', '') ILIKE '%' || $2 || '%'
+        OR COALESCE(data->'location'->>'city', '') ILIKE '%' || $2 || '%'
+        OR COALESCE(data->'location'->>'area', '') ILIKE '%' || $2 || '%'
+        OR COALESCE(data->>'posterName', '') ILIKE '%' || $2 || '%'
+      )
+    `;
+
+    const [countRows, listingRows] = await Promise.all([
+      this.databaseService.query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count FROM app_listings WHERE ${where}`,
+        [type, search],
+      ),
+      this.databaseService.query<{
+        id: string;
+        data: ListingRecord;
+        created_at: string;
+      }>(
+        `SELECT id, data, created_at::text
+         FROM app_listings
+         WHERE ${where}
+         ORDER BY created_at DESC
+         LIMIT $3 OFFSET $4`,
+        [type, search, limit, offset],
+      ),
+    ]);
+
+    const items = listingRows.map((row) => {
+      const listing = row.data;
+      const rawStatus = String(listing.listingVerificationStatus || listing.propertyVerificationStatus || 'unknown');
+      const status: AdminListingStatus = ['pending', 'in-review'].includes(rawStatus)
+        ? 'pending'
+        : ['verified', 'unverified', 'rejected'].includes(rawStatus)
+          ? rawStatus as AdminListingStatus
+          : 'unknown';
+
+      return {
+        id: row.id,
+        title: listing.title || 'Untitled listing',
+        type: String(listing.type || 'unknown'),
+        city: listing.location?.city || '',
+        area: listing.location?.area || '',
+        ownerName: listing.posterName || 'Unknown',
+        status,
+        createdAt: row.created_at,
+      };
+    });
+
+    return { items, page, limit, total: Number(countRows[0]?.count ?? 0) };
   }
 
   async getStats(): Promise<{
