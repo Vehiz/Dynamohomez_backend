@@ -6,6 +6,7 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  BadRequestException,
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { mkdir, unlink, writeFile } from 'fs/promises';
@@ -231,6 +232,39 @@ export class PlatformService {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         PRIMARY KEY (user_id, profile_id)
       )
+    `);
+
+    await this.databaseService.query(`
+      CREATE TABLE IF NOT EXISTS app_listing_moderation_audit (
+        id TEXT PRIMARY KEY,
+        listing_id TEXT NOT NULL,
+        admin_id TEXT NOT NULL,
+        action TEXT NOT NULL, -- approve, reject, flag, etc.
+        reason TEXT NOT NULL,
+        previous_status TEXT,
+        new_status TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+
+    await this.databaseService.query(`
+      CREATE TABLE IF NOT EXISTS app_verification_audit (
+        id TEXT PRIMARY KEY,
+        document_id TEXT NOT NULL,
+        reviewer_id TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        reason TEXT,
+        previous_status TEXT,
+        new_status TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+
+    await this.databaseService.query(`
+      ALTER TABLE app_listing_verification_documents
+        ADD COLUMN IF NOT EXISTS reviewed_by TEXT,
+        ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS rejection_reason TEXT
     `);
 
     const profilesCount = await this.databaseService.query<{ count: string }>(
@@ -1679,5 +1713,170 @@ export class PlatformService {
     }
 
     return { balance: await this.readWalletBalance(userId) };
+  }
+
+  async moderateListing(
+    listingId: string,
+    action: 'approve' | 'reject' | 'flag',
+    reason: string,
+    adminId: string,
+  ): Promise<ListingRecord> {
+    await this.ensureSchemaReady();
+    const listing = await this.getListingById(listingId);
+    const previousStatus = listing.listingVerificationStatus || listing.propertyVerificationStatus || 'unknown';
+    let newListingStatus: ListingRecord['listingVerificationStatus'];
+    let newPropertyStatus: ListingRecord['propertyVerificationStatus'];
+    if (action === 'approve') {
+      newListingStatus = 'verified';
+      newPropertyStatus = 'verified';
+    } else if (action === 'reject') {
+      newListingStatus = 'unverified';
+      newPropertyStatus = 'rejected';
+    } else if (action === 'flag') {
+      newListingStatus = 'pending';
+      newPropertyStatus = 'in-review';
+    } else throw new BadRequestException('Invalid moderation action');
+    const updated: ListingRecord = { ...listing, listingVerificationStatus: newListingStatus, propertyVerificationStatus: newPropertyStatus };
+    await this.databaseService.query(
+      'UPDATE app_listings SET data = $2::jsonb, updated_at = NOW() WHERE id = $1',
+      [listingId, JSON.stringify(updated)],
+    );
+    await this.databaseService.query(
+      `INSERT INTO app_listing_moderation_audit (id, listing_id, admin_id, action, reason, previous_status, new_status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [randomUUID(), listingId, adminId, action, reason, previousStatus, `${newListingStatus}|${newPropertyStatus}`],
+    );
+    return updated;
+  }
+
+  async getListingModerationAudit(listingId: string): Promise<any[]> {
+    await this.ensureSchemaReady();
+    const rows = await this.databaseService.query<{
+      id: string;
+      listing_id: string;
+      admin_id: string;
+      action: string;
+      reason: string;
+      previous_status: string;
+      new_status: string;
+      created_at: string;
+    }>(
+      'SELECT * FROM app_listing_moderation_audit WHERE listing_id = $1 ORDER BY created_at DESC',
+      [listingId],
+    );
+    return rows;
+  }
+
+  async getAdminVerificationQueue(filters: { page?: number; limit?: number; status?: string; search?: string }): Promise<{
+    items: Array<{ id: string; userId: string; listingId: string | null; listingType: string; purpose: string; fileName: string; mimeType: string; status: string; reviewedBy: string | null; reviewedAt: string | null; rejectionReason: string | null; createdAt: string }>;
+    page: number;
+    limit: number;
+    total: number;
+  }> {
+    await this.ensureSchemaReady();
+    const page = Math.max(1, Math.trunc(filters.page || 1));
+    const limit = Math.min(100, Math.max(1, Math.trunc(filters.limit || 20)));
+    const offset = (page - 1) * limit;
+    const status = ['pending', 'approved', 'rejected'].includes(filters.status || '') ? filters.status : null;
+    const search = filters.search?.trim() || null;
+    const where = `
+      ($1::text IS NULL OR status = $1)
+      AND ($2::text IS NULL OR file_name ILIKE '%' || $2 || '%' OR listing_type ILIKE '%' || $2 || '%' OR COALESCE(listing_id, '') ILIKE '%' || $2 || '%')
+    `;
+    const [countRows, rows] = await Promise.all([
+      this.databaseService.query<{ count: number }>(`SELECT COUNT(*)::int AS count FROM app_listing_verification_documents WHERE ${where}`, [status, search]),
+      this.databaseService.query<{ id: string; user_id: string; listing_id: string | null; listing_type: string; purpose: string; file_name: string; mime_type: string; status: string; reviewed_by: string | null; reviewed_at: string | null; rejection_reason: string | null; created_at: string }>(
+        `SELECT id, user_id, listing_id, listing_type, purpose, file_name, mime_type, status, reviewed_by, reviewed_at::text, rejection_reason, created_at::text
+         FROM app_listing_verification_documents
+         WHERE ${where}
+         ORDER BY created_at DESC
+         LIMIT $3 OFFSET $4`,
+        [status, search, limit, offset],
+      ),
+    ]);
+    return {
+      items: rows.map((row) => ({
+        id: row.id,
+        userId: row.user_id,
+        listingId: row.listing_id,
+        listingType: row.listing_type,
+        purpose: row.purpose,
+        fileName: row.file_name,
+        mimeType: row.mime_type,
+        status: row.status,
+        reviewedBy: row.reviewed_by,
+        reviewedAt: row.reviewed_at,
+        rejectionReason: row.rejection_reason,
+        createdAt: row.created_at,
+      })),
+      page,
+      limit,
+      total: Number(countRows[0]?.count ?? 0),
+    };
+  }
+
+  async getAdminVerificationDocument(documentId: string): Promise<{ filePath: string; mimeType: string; fileName: string }> {
+    await this.ensureSchemaReady();
+    const rows = await this.databaseService.query<{ file_path: string; mime_type: string; file_name: string }>(
+      'SELECT file_path, mime_type, file_name FROM app_listing_verification_documents WHERE id = $1 LIMIT 1',
+      [documentId],
+    );
+    if (!rows[0]) throw new NotFoundException('Verification document not found');
+    return { filePath: rows[0].file_path, mimeType: rows[0].mime_type, fileName: rows[0].file_name };
+  }
+
+  async decideAdminVerificationDocument(documentId: string, decision: 'approved' | 'rejected', reason: string, reviewerId: string): Promise<{ id: string; status: string }> {
+    await this.ensureSchemaReady();
+    const normalizedReason = reason.trim();
+    if (normalizedReason.length < 3) throw new HttpException('A review reason of at least 3 characters is required.', HttpStatus.BAD_REQUEST);
+
+    const rows = await this.databaseService.query<{ id: string; status: string; listing_id: string | null }>(
+      'SELECT id, status, listing_id FROM app_listing_verification_documents WHERE id = $1 LIMIT 1',
+      [documentId],
+    );
+    if (!rows[0]) throw new NotFoundException('Verification document not found');
+
+    const previousStatus = rows[0].status;
+    await this.databaseService.query(
+      `UPDATE app_listing_verification_documents
+       SET status = $2, reviewed_by = $3, reviewed_at = NOW(), rejection_reason = $4, updated_at = NOW()
+       WHERE id = $1`,
+      [documentId, decision, reviewerId, decision === 'rejected' ? normalizedReason : null],
+    );
+    await this.databaseService.query(
+      `INSERT INTO app_verification_audit (id, document_id, reviewer_id, decision, reason, previous_status, new_status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [randomUUID(), documentId, reviewerId, decision, normalizedReason, previousStatus, decision],
+    );
+
+    if (rows[0].listing_id) {
+      const listingRows = await this.databaseService.query<{ data: ListingRecord }>(
+        'SELECT data FROM app_listings WHERE id = $1 LIMIT 1',
+        [rows[0].listing_id],
+      );
+      if (listingRows[0]) {
+        const listing = listingRows[0].data;
+        const updated: ListingRecord = {
+          ...listing,
+          listingVerificationStatus: decision === 'approved' ? 'verified' : 'unverified',
+          propertyVerificationStatus: decision === 'approved' ? 'verified' : 'rejected',
+          verified: decision === 'approved',
+        };
+        await this.databaseService.query(
+          'UPDATE app_listings SET data = $2::jsonb, updated_at = NOW() WHERE id = $1',
+          [rows[0].listing_id, JSON.stringify(updated)],
+        );
+      }
+    }
+
+    return { id: documentId, status: decision };
+  }
+
+  async getAdminVerificationAudit(documentId: string): Promise<Array<Record<string, unknown>>> {
+    await this.ensureSchemaReady();
+    return this.databaseService.query<Record<string, unknown>>(
+      'SELECT id, document_id, reviewer_id, decision, reason, previous_status, new_status, created_at::text FROM app_verification_audit WHERE document_id = $1 ORDER BY created_at DESC',
+      [documentId],
+    );
   }
 }

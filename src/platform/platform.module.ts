@@ -8,6 +8,8 @@ import { StatsController } from './platform.stats.controller';
 import { WalletController } from './platform.wallet.controller';
 import { AdminController } from './platform.admin.controller';
 import { DatabaseService } from '../config/database';
+import { JwtAuthGuard } from '../auth/jwt.guard';
+import { RolesGuard } from '../auth/roles.guard';
 
 @Module({
   controllers: [
@@ -19,7 +21,7 @@ import { DatabaseService } from '../config/database';
     WalletController,
     AdminController,
   ],
-  providers: [PlatformService, DatabaseService],
+  providers: [PlatformService, DatabaseService, JwtAuthGuard, RolesGuard],
   exports: [PlatformService],
 })
 export class PlatformModule {}
